@@ -1,0 +1,22 @@
+# Foundry
+out/
+cache/
+broadcast/
+
+# Local env (NEVER commit RPC URLs or API keys)
+.env
+.env.local
+.env.*.local
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Logs
+test_logs/*.txt
+test_logs/*.out
+!test_logs/.gitkeep
+
+# Foundry lockfile (committed; ignore other auxiliaries)
+node_modules/

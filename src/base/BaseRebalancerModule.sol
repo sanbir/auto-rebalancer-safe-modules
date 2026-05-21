@@ -10,68 +10,51 @@ interface IERC20BalanceMin {
 }
 
 /// @title BaseRebalancerModule
-/// @notice Shared scaffolding for every Auto-Rebalancer Safe v1.5 module.
-///         A concrete module is bound at construction to one
-///         `(Safe, target, asset, rebalancerBot)` tuple and exposes ONE entry function.
-///         The Safe itself is the share / aToken / underlying holder; funds never sit in
-///         the module.
+/// @notice Shared scaffolding for every Auto-Rebalancer per-Safe Safe v1.5
+///         module. A concrete derived module is bound at construction to one
+///         `(Safe, proxy, target, asset, rebalancerBot)` tuple.
 ///
-///         Authorization model:
-///           A call to the module's entry function is permitted when
-///           `msg.sender == rebalancerBot` (the off-chain executor)
-///           OR `IOwnerManager(safe).isOwner(msg.sender)` (manual fallback by an owner).
-///           Owner rotations on the Safe are picked up automatically because the lookup
-///           is a live `isOwner` read.
+///         - `safe`: the user's Safe driving the call.
+///         - `proxy`: the singleton execution proxy (e.g. Erc4626Proxy).
+///         - `target`: the underlying protocol contract (e.g. a specific
+///           MetaMorpho vault, an Aave V3 Pool, a Comet market) — passed by
+///           the module to the proxy at call time so the proxy can apply its
+///           whitelist + protocol-specific routing.
+///         - `asset`: the ERC-20 underlying handled by this module.
+///         - `rebalancerBot`: the off-chain executor key (immutable).
 ///
-///         Hardcoded invariants every concrete module inherits and cannot violate:
-///           - operation = Call (no DelegateCall)
-///           - target of every Safe-driven call is one of the immutable addresses
-///             stored at construction (`target` or `asset`)
-///           - recipient parameters in protocol calldata are pinned to `safe`
-///           - withdrawn / deposited amount is measured by `balanceOf` delta
-///             — ground truth across all protocols, including ones that omit return data
-///           - no DelegateCall, no MultiSend, no fallback-handler manipulation,
-///             no Safe management (owners, threshold, modules, guards) is reachable.
+///         Authorization: `msg.sender == rebalancerBot` OR
+///         `IOwnerManager(safe).isOwner(msg.sender)`. Owner rotations
+///         propagate via the live `isOwner` lookup.
 ///
-///         These properties hold regardless of `_buildInnerCall` correctness, because
-///         the inner call target and recipient are constants from the module's
-///         storage, not derived from caller-provided input.
+///         Reentrancy: a single-slot guard private to the module. The Proxy
+///         has its own OZ ReentrancyGuard; both apply.
 abstract contract BaseRebalancerModule {
-    /// @notice The Safe whose `execTransactionFromModule` this module drives.
     address public immutable safe;
-
-    /// @notice The protocol contract this module is bound to (Aave Pool, Comet,
-    ///         ERC-4626 vault, Maple pool, Lido WithdrawalQueue, etc.).
+    address public immutable proxy;
     address public immutable target;
-
-    /// @notice The underlying ERC-20 asset moved by this module. For native-ETH paths
-    ///         (Lido staking) this is the wstETH-equivalent receipt token for delta
-    ///         measurement, or address(0) where measurement is via the Safe's native ETH balance.
     address public immutable asset;
-
-    /// @notice The off-chain executor authorised to invoke the module's entry function.
-    ///         Stored as immutable to make the trust assumption explicit and revocable
-    ///         (revocation = `disableModule` on the Safe via 1-of-N owner action).
     address public immutable rebalancerBot;
+
+    uint256 private _reentrancyStatus = 1;
 
     error NotAuthorized(address caller);
     error ZeroAddress();
     error ZeroAmount();
     error SafeCallFailed();
     error InsufficientBalance();
+    error Reentered();
 
-    constructor(address safe_, address target_, address asset_, address rebalancerBot_) {
-        if (safe_ == address(0) || target_ == address(0) || rebalancerBot_ == address(0)) revert ZeroAddress();
-        // `asset_` is allowed to be zero only for paths that measure ETH balance.
+    constructor(address safe_, address proxy_, address target_, address asset_, address rebalancerBot_) {
+        if (safe_ == address(0) || proxy_ == address(0) || target_ == address(0) || rebalancerBot_ == address(0)) {
+            revert ZeroAddress();
+        }
         safe = safe_;
+        proxy = proxy_;
         target = target_;
         asset = asset_;
         rebalancerBot = rebalancerBot_;
     }
-
-    // ----------------------------------------------------------
-    // Authorization
-    // ----------------------------------------------------------
 
     function _checkAuthorized() internal view {
         if (msg.sender != rebalancerBot && !IOwnerManager(safe).isOwner(msg.sender)) {
@@ -79,12 +62,13 @@ abstract contract BaseRebalancerModule {
         }
     }
 
-    // ----------------------------------------------------------
-    // Safe execution helper
-    // ----------------------------------------------------------
+    modifier nonReentrant() {
+        if (_reentrancyStatus != 1) revert Reentered();
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
+    }
 
-    /// @notice Drive the Safe to execute `data` against `to` with `value` wei attached.
-    ///         Bubbles the inner revert reason if the call fails.
     function _drive(address to, uint256 value, bytes memory data) internal {
         (bool ok, bytes memory ret) =
             IModuleManager(safe).execTransactionFromModuleReturnData(to, value, data, Enum.Operation.Call);
@@ -96,14 +80,9 @@ abstract contract BaseRebalancerModule {
         }
     }
 
-    /// @notice Short-hand for `_drive(to, 0, data)`.
     function _drive(address to, bytes memory data) internal {
         _drive(to, 0, data);
     }
-
-    // ----------------------------------------------------------
-    // Balance read helper
-    // ----------------------------------------------------------
 
     function _balanceOf(address token, address account) internal view returns (uint256) {
         return IERC20BalanceMin(token).balanceOf(account);

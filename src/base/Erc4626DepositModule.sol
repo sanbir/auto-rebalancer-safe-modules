@@ -1,22 +1,37 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.25;
 
-import {BaseDepositModule} from "./BaseDepositModule.sol";
-import {IERC4626Min} from "../interfaces/IERC4626Min.sol";
+import {BaseRebalancerModule} from "./BaseRebalancerModule.sol";
+import {Erc4626Proxy} from "../proxies/Erc4626Proxy.sol";
+
+interface IERC20Min {
+    function approve(address, uint256) external returns (bool);
+}
 
 /// @title Erc4626DepositModule
-/// @notice Concrete `BaseDepositModule` for any standard ERC-4626 vault.
-/// @dev    Inner call: `IERC4626.deposit(amount, safe)`. Shares are minted to the Safe.
-contract Erc4626DepositModule is BaseDepositModule {
-    constructor(address safe_, address vault_, address asset_, address rebalancerBot_)
-        BaseDepositModule(safe_, vault_, asset_, rebalancerBot_)
-    {}
-
-    function _buildInnerCall(uint256 amount) internal view virtual override returns (bytes memory) {
-        return abi.encodeCall(IERC4626Min.deposit, (amount, safe));
+/// @notice Generic ERC-4626 deposit module that forwards via `Erc4626Proxy`.
+///         Used by per-protocol named subclasses for audit/runbook clarity
+///         (see `src/{sky,spark,fluid,morpho,maple,ethena}/…`).
+contract Erc4626DepositModule is BaseRebalancerModule {
+    constructor(address safe_, address proxy_, address vault_, address asset_, address rebalancerBot_)
+        BaseRebalancerModule(safe_, proxy_, vault_, asset_, rebalancerBot_)
+    {
+        if (asset_ == address(0)) revert ZeroAddress();
     }
 
-    function innerSelector() external pure returns (bytes4) {
-        return IERC4626Min.deposit.selector;
+    event DepositForwarded(address indexed caller, uint256 amount, uint256 sharesMinted);
+
+    function deposit(uint256 amount) external nonReentrant returns (uint256 sharesMinted) {
+        _checkAuthorized();
+        if (amount == 0) revert ZeroAmount();
+        if (_balanceOf(asset, safe) < amount) revert InsufficientBalance();
+
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, 0)));
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, amount)));
+        _drive(proxy, abi.encodeCall(Erc4626Proxy.deposit, (asset, target, amount)));
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, 0)));
+
+        sharesMinted = _balanceOf(target, safe);
+        emit DepositForwarded(msg.sender, amount, sharesMinted);
     }
 }

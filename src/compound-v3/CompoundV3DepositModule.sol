@@ -1,31 +1,36 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.25;
 
-import {BaseDepositModule} from "../base/BaseDepositModule.sol";
-import {IComet} from "../interfaces/IComet.sol";
+import {BaseRebalancerModule} from "../base/BaseRebalancerModule.sol";
+import {CompoundV3Proxy} from "../proxies/CompoundV3Proxy.sol";
+
+interface IERC20Min {
+    function approve(address, uint256) external returns (bool);
+}
 
 /// @title CompoundV3DepositModule
-/// @notice Uses `Comet.supplyTo(dst, asset, amount)` so the recipient (`dst`) is pinned
-///         to the Safe in calldata. Compound V3 returns no value from supply, so the
-///         module relies solely on the asset-balance delta as ground truth.
-///
-///         Mainnet markets:
-///           - cUSDCv3 = 0xc3d688B66703497DAA19211EEdff47f25384cdc3 (base = USDC)
-///           - cUSDTv3 = 0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840 (base = USDT)
-contract CompoundV3DepositModule is BaseDepositModule {
-    constructor(address safe_, address comet_, address asset_, address rebalancerBot_)
-        BaseDepositModule(safe_, comet_, asset_, rebalancerBot_)
-    {}
-
-    function comet() external view returns (address) {
-        return target;
+/// @notice Forwards Compound V3 supplies via CompoundV3Proxy. `target` is the
+///         Comet market address (cUSDCv3, cUSDTv3, …).
+contract CompoundV3DepositModule is BaseRebalancerModule {
+    constructor(address safe_, address proxy_, address comet_, address asset_, address rebalancerBot_)
+        BaseRebalancerModule(safe_, proxy_, comet_, asset_, rebalancerBot_)
+    {
+        if (asset_ == address(0)) revert ZeroAddress();
     }
 
-    function _buildInnerCall(uint256 amount) internal view override returns (bytes memory) {
-        return abi.encodeCall(IComet.supplyTo, (safe, asset, amount));
-    }
+    event DepositForwarded(address indexed caller, uint256 amount, uint256 cometCredited);
 
-    function innerSelector() external pure returns (bytes4) {
-        return IComet.supplyTo.selector;
+    function deposit(uint256 amount) external nonReentrant returns (uint256 cometCredited) {
+        _checkAuthorized();
+        if (amount == 0) revert ZeroAmount();
+        if (_balanceOf(asset, safe) < amount) revert InsufficientBalance();
+
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, 0)));
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, amount)));
+        _drive(proxy, abi.encodeCall(CompoundV3Proxy.deposit, (asset, target, amount)));
+        _drive(asset, abi.encodeCall(IERC20Min.approve, (proxy, 0)));
+
+        cometCredited = _balanceOf(target, safe);
+        emit DepositForwarded(msg.sender, amount, cometCredited);
     }
 }

@@ -4,6 +4,7 @@ pragma solidity 0.8.25;
 import {console2} from "forge-std/Test.sol";
 
 import {BaseFork, IERC20Min} from "../BaseFork.t.sol";
+import {Erc4626Proxy} from "../../src/proxies/Erc4626Proxy.sol";
 import {SkySavingsUsdsDepositModule} from "../../src/sky/SkySavingsUsdsDepositModule.sol";
 import {SkySavingsUsdsWithdrawalModule} from "../../src/sky/SkySavingsUsdsWithdrawalModule.sol";
 import {SkyDsrDepositModule} from "../../src/sky/SkyDsrDepositModule.sol";
@@ -13,59 +14,52 @@ contract SkyTest is BaseFork {
     address constant S_USDS = 0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD;
     address constant S_DAI = 0x83F20F44975D03b1b09e64809B757c47f942BEeA;
 
+    Erc4626Proxy internal proxy_;
+
     function setUp() public {
         _baseSetUp();
         vm.label(S_USDS, "sUSDS");
         vm.label(S_DAI, "sDAI");
+        proxy_ = new Erc4626Proxy(PROXY_ADMIN, FEE_RECIPIENT, "v1");
+        vm.startPrank(PROXY_ADMIN);
+        proxy_.whitelistTarget(USDS, S_USDS);
+        proxy_.whitelistTarget(DAI, S_DAI);
+        vm.stopPrank();
     }
 
     function test_FullFlow_SkySavingsUsds() public {
-        SkySavingsUsdsDepositModule depositMod =
-            new SkySavingsUsdsDepositModule(address(safe), S_USDS, USDS, REBALANCER_BOT);
-        SkySavingsUsdsWithdrawalModule withdrawMod =
-            new SkySavingsUsdsWithdrawalModule(address(safe), S_USDS, USDS, REBALANCER_BOT);
-
-        _enableModule(address(depositMod));
-        _enableModule(address(withdrawMod));
-
-        uint256 supplyAmount = 100_000e18;
-        _fundSafe(USDS, supplyAmount);
-
-        vm.prank(REBALANCER_BOT);
-        uint256 deposited = depositMod.deposit(supplyAmount);
-        assertEq(deposited, supplyAmount);
-
-        uint256 shares = IERC20Min(S_USDS).balanceOf(address(safe));
-        assertGt(shares, 0, "Safe holds sUSDS shares");
-        console2.log("sUSDS shares:", shares);
-
-        vm.prank(REBALANCER_BOT);
-        uint256 withdrawn = withdrawMod.withdrawAll();
-        assertGe(withdrawn, supplyAmount - 2);
-        assertEq(IERC20Min(S_USDS).balanceOf(address(safe)), 0, "all sUSDS shares burned");
+        _run4626(USDS, S_USDS, 100_000e18, "sUSDS");
     }
 
     function test_FullFlow_SkyDsrDai() public {
-        SkyDsrDepositModule depositMod = new SkyDsrDepositModule(address(safe), S_DAI, DAI, REBALANCER_BOT);
-        SkyDsrWithdrawalModule withdrawMod = new SkyDsrWithdrawalModule(address(safe), S_DAI, DAI, REBALANCER_BOT);
+        _run4626(DAI, S_DAI, 100_000e18, "sDAI");
+    }
 
-        _enableModule(address(depositMod));
-        _enableModule(address(withdrawMod));
-
-        uint256 supplyAmount = 100_000e18;
-        _fundSafe(DAI, supplyAmount);
+    function _run4626(address asset_, address vault, uint256 supplyAmount, string memory label) internal {
+        // Choose module by asset (same code path).
+        address dep;
+        address wd;
+        if (asset_ == USDS) {
+            dep = address(new SkySavingsUsdsDepositModule(address(safe), address(proxy_), vault, asset_, REBALANCER_BOT));
+            wd = address(
+                new SkySavingsUsdsWithdrawalModule(address(safe), address(proxy_), vault, asset_, REBALANCER_BOT)
+            );
+        } else {
+            dep = address(new SkyDsrDepositModule(address(safe), address(proxy_), vault, asset_, REBALANCER_BOT));
+            wd = address(new SkyDsrWithdrawalModule(address(safe), address(proxy_), vault, asset_, REBALANCER_BOT));
+        }
+        _enableModule(dep);
+        _enableModule(wd);
+        _fundSafe(asset_, supplyAmount);
 
         vm.prank(REBALANCER_BOT);
-        uint256 deposited = depositMod.deposit(supplyAmount);
-        assertEq(deposited, supplyAmount);
-
-        uint256 shares = IERC20Min(S_DAI).balanceOf(address(safe));
-        assertGt(shares, 0, "Safe holds sDAI shares");
+        SkyDsrDepositModule(dep).deposit(supplyAmount);
+        assertGt(IERC20Min(vault).balanceOf(address(safe)), 0);
 
         vm.prank(REBALANCER_BOT);
-        uint256 withdrawn = withdrawMod.withdrawAll();
-        assertGe(withdrawn, supplyAmount - 2);
-        assertEq(IERC20Min(S_DAI).balanceOf(address(safe)), 0);
-        console2.log("DAI after Sky DSR withdraw:", IERC20Min(DAI).balanceOf(address(safe)));
+        uint256 out = SkyDsrWithdrawalModule(wd).redeemAll();
+        assertGe(out, supplyAmount - 2);
+        assertEq(IERC20Min(vault).balanceOf(address(safe)), 0);
+        console2.log(string.concat("asset after (", label, "):"), IERC20Min(asset_).balanceOf(address(safe)));
     }
 }

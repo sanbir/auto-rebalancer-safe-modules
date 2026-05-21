@@ -1,224 +1,154 @@
-# Implementation Plan — Auto-Rebalancer Safe Modules
+# Implementation Plan (v2 — 3-tier proxy topology)
 
-> Working document. Update as work progresses.
+> v1 plan archived in git history. v2 introduces per-protocol singleton
+> Proxies between Safe and protocol. See
+> [`ADR-0002-v2-proxy-topology.md`](ADR-0002-v2-proxy-topology.md).
 
 ## Goal
 
-Mirror the `defi-withdrawal-safe-modules` repo's tech and structure, but
-provide a **deposit + withdrawal** Safe-module pair for each of the
-P2P Auto-Rebalancer's supported yield venues. The Safe holds funds
-directly (no Mellow Subvault), and a `rebalancerBot` immutable per module
-is the off-chain executor.
+Mirror Rosetta's `MorphoProxy` defensive primitives — `Pausable`,
+`ReentrancyGuard`, same-block guard, asset-target whitelist, role
+separation, `0.0001 %` routing fee on `reallocate` — applied on a
+singleton per-protocol proxy that every user's Safe forwards to via a
+thin per-(Safe, Proxy) Safe module.
 
 ## Constraints
 
-- **No mocks anywhere.** Tests fork mainnet at a fixed block (`FORK_BLOCK = 25025000`).
-- **`MAINNET_RPC_URL`** read from env at test time. Never committed.
-- **`ETHERSCAN_API_KEY`** read from env when fetching contract metadata. Never committed.
-- Protocol calldata verified against either:
-  - In-tree source under `/Users/alex/RustroverProjects/mellow/{aave,compound,sparklend,spark,fluid,morpho,sky,maple,lido,ethena}`, OR
-  - The sister repo's already-verified interfaces (`defi-withdrawal-safe-modules/src/interfaces`), OR
-  - Mainnet Etherscan verified-source pages.
-- Per-test scenario: deploy Safe → enable module(s) → seed Safe with asset → execute module-driven deposit → assert on real protocol-side balance → module-driven withdrawal → assert recovery.
-- No `vm.mockCall`, ever. Live mainnet contracts only.
+- **No mocks.** Tests fork mainnet at `FORK_BLOCK = 25025000`.
+- **Real protocol contracts** at their canonical mainnet addresses.
+- **`MAINNET_RPC_URL` / `ETHERSCAN_API_KEY`** read from env, NEVER committed.
+- **`via_ir = true`** required for compilation (Aave V3 Pool's 15-tuple
+  return blows the EVM stack in regular Yul).
 
 ## Routes table (verified mainnet addresses)
 
-| # | Route | Protocol contract | Asset | Module pair |
-|---|---|---|---|---|
-| 1 | aave-v3:USDC | Pool `0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2` | USDC | `AaveV3{Deposit,Withdrawal}Module` |
-| 2 | aave-v3:USDT | Pool `0x87870Bca…` | USDT | `AaveV3{Deposit,Withdrawal}Module` |
-| 3 | sparklend:USDS | Pool `0xC13e21B648A5Ee794902342038FF3aDAB66BE987` | USDS | `Sparklend{Deposit,Withdrawal}Module` |
-| 4 | sparklend:USDT | Pool `0xC13e21B6…` | USDT | `Sparklend{Deposit,Withdrawal}Module` |
-| 5 | compound-v3:USDC | cUSDCv3 `0xc3d688B66703497DAA19211EEdff47f25384cdc3` | USDC | `CompoundV3{Deposit,Withdrawal}Module` |
-| 6 | compound-v3:USDT | cUSDTv3 `0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840` | USDT | `CompoundV3{Deposit,Withdrawal}Module` |
-| 7 | sky-savings:USDS | sUSDS `0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD` | USDS | `SkySavingsUsds{Deposit,Withdrawal}Module` |
-| 8 | sky-dsr:DAI | sDAI `0x83F20F44975D03b1b09e64809B757c47f942BEeA` | DAI | `SkyDsr{Deposit,Withdrawal}Module` |
-| 9 | spark-savings:USDC | sUSDC `0xBc65ad17c5C0a2A4D159fa5a503f4992c7B545FE` | USDC | `SparkSavings{Deposit,Withdrawal}Module` |
-| 10 | fluid-lend:USDC | fUSDC `0x9Fb7b4477576Fe5B32be4C1843aFB1e55F251B33` | USDC | `FluidLend{Deposit,Withdrawal}Module` |
-| 11 | fluid-lend:USDT | fUSDT `0x5C20B550819128074FD538Edf79791733ccEdd18` | USDT | `FluidLend{Deposit,Withdrawal}Module` |
-| 12 | morpho-steakhouse:USDC | steakUSDC `0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB` | USDC | `MorphoVault{Deposit,Withdrawal}Module` |
-| 13 | morpho-steakhouse:USDT | steakUSDT `0xbEef047a543E45807105E51A8BBEFCc5950fcfBa` | USDT | `MorphoVault{Deposit,Withdrawal}Module` |
-| 14 | morpho-gauntlet:USDC | gtUSDC `0xdd0F28e19C1780eB6396170735D45153D261490d` | USDC | `MorphoVault{Deposit,Withdrawal}Module` |
-| 15 | morpho-gauntlet-core | gtUSDCcore `0x8eB67A509616cd6A7c1B3c8C21D48FF57df3d458` | USDC | `MorphoVault{Deposit,Withdrawal}Module` |
-| 16 | maple:syrupUSDC | syrupUSDC `0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b` | USDC | `MapleDepositModule` + `MapleRequestRedeemModule` + `MapleRedeemModule` |
-| 17 | maple:syrupUSDT | syrupUSDT `0x356B8d89c1e1239Cbbb9dE4815c39A1474d5BA7D` | USDT | same as #16 |
-| 18 | lido:stETH | stETH `0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84` + WithdrawalQueue `0x889edC2eDab5f40e902b864aD4d7AdE8E412F9B1` | ETH↔stETH | `LidoStEthDepositModule` + `LidoStEthWithdrawalRequestModule` |
-| 19 | ethena:sUSDe | sUSDe `0x9D39A5DE30e57443BfF2A8307A4256c8797A3497` | USDe | `EthenaSUSDeDepositModule` + `EthenaSUSDeCooldownModule` + `EthenaSUSDeUnstakeModule` |
+| Route | Per-protocol Proxy | Whitelist entry (asset → target) |
+|---|---|---|
+| Aave V3 USDC, USDT | `AaveV3Proxy` | `(USDC, AaveV3Pool)`, `(USDT, AaveV3Pool)` |
+| Sparklend USDS, USDT | `AaveV3Proxy` (shared) | `(USDS, SparklendPool)`, `(USDT, SparklendPool)` |
+| Compound V3 USDC, USDT | `CompoundV3Proxy` | `(USDC, cUSDCv3)`, `(USDT, cUSDTv3)` |
+| Sky Savings (sUSDS) | `Erc4626Proxy` | `(USDS, sUSDS)` |
+| Sky DSR (sDAI) | `Erc4626Proxy` | `(DAI, sDAI)` |
+| Spark Savings (sUSDC) | `Erc4626Proxy` | `(USDC, sUSDC)` |
+| Fluid (fUSDC, fUSDT) | `Erc4626Proxy` | `(USDC, fUSDC)`, `(USDT, fUSDT)` |
+| MetaMorpho Steakhouse USDC, USDT | `Erc4626Proxy` | `(USDC, steakUSDC)`, `(USDT, steakUSDT)` |
+| MetaMorpho Gauntlet USDC Prime, Core | `Erc4626Proxy` | `(USDC, gtUSDC)`, `(USDC, gtUSDCcore)` |
+| Maple syrupUSDC (deposit) | `Erc4626Proxy` | `(USDC, syrupUSDC)` |
+| Maple syrupUSDC (redeem) | `MapleRedemptionProxy` | `(USDC, syrupUSDC)` |
+| Lido stETH (stake) | none — direct call | n/a |
+| Lido stETH (withdrawal request) | `LidoStEthWithdrawalProxy` | `(stETH, WithdrawalQueue)` |
+| Ethena sUSDe (deposit) | `Erc4626Proxy` | `(USDe, sUSDe)` |
+| Ethena sUSDe (cooldown / unstake) | none — direct call | n/a |
 
-## Architecture
-
-```
-src/
-├── base/
-│   ├── BaseRebalancerModule.sol         (abstract — auth + execTransactionFromModule)
-│   ├── BaseDepositModule.sol            (abstract — approve→supply→re-zero)
-│   ├── BaseWithdrawalModule.sol         (abstract — single redeem/withdraw)
-│   ├── Erc4626DepositModule.sol         (concrete — IERC4626.deposit(amount, safe))
-│   └── Erc4626WithdrawalModule.sol      (concrete — IERC4626.redeem(shares, safe, safe))
-├── interfaces/
-│   ├── IERC20Min.sol
-│   ├── IERC4626Min.sol
-│   ├── IAaveV3Pool.sol
-│   ├── IComet.sol
-│   ├── IMaplePool.sol
-│   ├── ILido.sol                        (IStETH + ILidoWithdrawalQueue)
-│   └── IEthena.sol                      (IStakedUSDe + cooldown)
-├── aave-v3/
-│   ├── AaveV3DepositModule.sol
-│   └── AaveV3WithdrawalModule.sol
-├── sparklend/
-│   ├── SparklendDepositModule.sol       (extends AaveV3DepositModule)
-│   └── SparklendWithdrawalModule.sol    (extends AaveV3WithdrawalModule)
-├── compound-v3/
-│   ├── CompoundV3DepositModule.sol
-│   └── CompoundV3WithdrawalModule.sol
-├── sky/
-│   ├── SkySavingsUsdsDepositModule.sol
-│   ├── SkySavingsUsdsWithdrawalModule.sol
-│   ├── SkyDsrDepositModule.sol
-│   └── SkyDsrWithdrawalModule.sol
-├── spark/
-│   ├── SparkSavingsDepositModule.sol
-│   └── SparkSavingsWithdrawalModule.sol
-├── fluid/
-│   ├── FluidLendDepositModule.sol
-│   └── FluidLendWithdrawalModule.sol
-├── morpho/
-│   ├── MorphoVaultDepositModule.sol
-│   └── MorphoVaultWithdrawalModule.sol
-├── maple/
-│   ├── MapleDepositModule.sol           (deposit is plain 4626)
-│   ├── MapleRequestRedeemModule.sol     (Step 1: pool.requestRedeem)
-│   └── MapleRedeemModule.sol            (Step 2: pool.redeem after queue processing)
-├── lido/
-│   ├── LidoStEthDepositModule.sol       (ETH → stETH.submit)
-│   └── LidoStEthWithdrawalRequestModule.sol  (stETH → queue NFT)
-└── ethena/
-    ├── EthenaSUSDeDepositModule.sol     (USDe → sUSDe; plain 4626)
-    ├── EthenaSUSDeCooldownModule.sol    (Step 1: cooldownShares)
-    └── EthenaSUSDeUnstakeModule.sol     (Step 2: unstake after cooldown)
-
-test/
-├── BaseFork.t.sol                       (shared fork + 1-of-1 Safe deployment)
-├── aave-v3/AaveV3.t.sol                 (USDC + USDT routes + negative tests)
-├── sparklend/Sparklend.t.sol            (USDS + USDT)
-├── compound-v3/CompoundV3.t.sol         (USDC + USDT)
-├── sky/Sky.t.sol                        (sUSDS + sDAI)
-├── spark/SparkSavings.t.sol             (sUSDC)
-├── fluid/FluidLend.t.sol                (fUSDC + fUSDT)
-├── morpho/MorphoVault.t.sol             (Steakhouse USDC/USDT + Gauntlet USDC Prime/Core)
-├── maple/Maple.t.sol                    (syrupUSDC + syrupUSDT, full request→process→redeem)
-├── lido/Lido.t.sol                      (stake + withdrawal-request)
-└── ethena/Ethena.t.sol                  (deposit + cooldown + warp + unstake)
-```
+(Mainnet addresses listed inline in the test files.)
 
 ## Build / test loop
 
 ```bash
-# Source the local .env (NOT committed)
 export $(grep -v '^#' .env | xargs)
 
 forge build
-forge test                                        # full suite
-forge test --mt test_FullFlow_AaveV3Usdc -vvvvv   # single route, full trace
+forge test                                              # whole suite
+forge test --match-path 'test/morpho/*.t.sol' -vvv     # one suite
+forge test --match-test test_Reallocate -vvvvv         # one test, full trace
 ```
 
 ## Status checklist
 
-### Source code
-- [x] `BaseRebalancerModule`, `BaseDepositModule`, `BaseWithdrawalModule`
-- [x] `Erc4626DepositModule`, `Erc4626WithdrawalModule`
-- [x] Aave V3 deposit + withdrawal
-- [x] Sparklend (extends Aave V3)
-- [x] Compound V3 deposit + withdrawal
-- [x] Sky Savings USDS + Sky DSR
-- [x] Spark Savings USDC
-- [x] Fluid fUSDC + fUSDT
-- [x] MetaMorpho (Steakhouse + Gauntlet)
-- [x] Maple (deposit + request + redeem)
-- [x] Lido (stake + request)
-- [x] Ethena (deposit + cooldown + unstake)
-- [x] Interfaces (`IERC20Min`, `IERC4626Min`, `IAaveV3Pool`, `IComet`, `IMaplePool`, `ILido`, `IEthena`)
+### Source code (v2)
 
-### Tests
+- [x] `BaseProxy.sol` — roles + pause + reentrancy + same-block + fee + whitelist
+- [x] `BaseProxyErrors.sol`, `BaseProxyEvents.sol`
+- [x] `AaveV3Proxy.sol` — deposit + withdraw (aToken pull)
+- [x] `CompoundV3Proxy.sol` — deposit + withdraw (`allow` + `withdrawFrom`)
+- [x] `Erc4626Proxy.sol` — deposit + redeem + reallocate (fee-charging)
+- [x] `MapleRedemptionProxy.sol` — request + remove + redeem (queue handling)
+- [x] `LidoStEthWithdrawalProxy.sol` — requestWithdrawal
+- [x] `BaseRebalancerModule.sol` — auth + execTransactionFromModule helper
+- [x] `Erc4626DepositModule.sol`, `Erc4626WithdrawalModule.sol`, `Erc4626ReallocateModule.sol`
+- [x] Per-protocol named modules (Aave V3, Sparklend, Compound V3, Sky×2, Spark, Fluid, Morpho, Maple×3, Lido×2, Ethena×3)
+- [x] Interfaces unchanged from v1
+
+### Tests (v2)
+
 - [x] `BaseFork.t.sol` shared scaffolding
-- [x] Aave V3 (full flow + negatives)
-- [x] Sparklend (USDS + USDT)
-- [x] Compound V3 (USDC + USDT)
-- [x] Sky (sUSDS + sDAI)
-- [x] Spark Savings (sUSDC)
-- [x] Fluid (fUSDC + fUSDT)
-- [x] MetaMorpho (Steakhouse + Gauntlet)
-- [x] Maple (syrupUSDC + syrupUSDT with permission grant + manual mode + process + redeem)
-- [x] Lido (stake + withdrawal request — claim out of scope, see ADR)
-- [x] Ethena (deposit + cooldown + warp 7 days + unstake)
+- [x] AaveV3: 10 tests (full flow + admin paths + negatives)
+- [x] Sparklend: 2 tests (USDS, USDT)
+- [x] Compound V3: 2 tests (USDC, USDT)
+- [x] Sky: 2 tests (sUSDS, sDAI)
+- [x] Spark Savings: 1 test (sUSDC)
+- [x] Fluid: 2 tests (fUSDC, fUSDT)
+- [x] MetaMorpho: 5 tests — incl. **`reallocate` charges 0.0001 % fee verified**
+- [x] Maple: 1 test (syrupUSDC full request → process → redeem)
+- [x] Lido: 2 tests (stake, withdrawal-request)
+- [x] Ethena: 1 test (deposit + cooldown + warp + unstake)
+
+**Total: 28 tests, all passing on fork at block 25 025 000.**
 
 ### Documentation
-- [x] `docs/IMPLEMENTATION_PLAN.md` (this file)
-- [x] `docs/ADR.md`
+
+- [x] `IMPLEMENTATION_PLAN.md` (this file)
+- [x] `ADR.md` (v1 ADR — module pattern still applies)
+- [x] `ADR-0002-v2-proxy-topology.md` (v2 ADR — proxy tier introduction)
+- [x] `Rosetta-MorphoProxy-On-chain-constraints.md` (gap analysis driving v2)
+- [x] `v2-vs-rosetta.md` (post-v2 comparison + "use Rosetta's actual MorphoProxy" answer)
 - [x] `README.md`
 
-## Key design decisions
+## Key v2 design decisions
 
-1. **End-user Safe, not a Mellow curator Safe.** Funds live directly in the
-   Safe; there is no `Subvault.call` wrapping. The outer call shape becomes
-   `safe.execTransactionFromModule(target | asset, value, data, Call)`.
+1. **Per-protocol singleton Proxies.** One Proxy per protocol family
+   (Aave V3, Compound V3, ERC-4626, Maple, Lido). All Safes share each
+   Proxy. Whitelist + pause + fee + roles live on the Proxy.
 
-2. **`rebalancerBot` immutable + Safe-owner fallback.** The bot is a separate
-   key bound at module construction; rotation = redeploy + `disableModule`.
-   Safe owners retain manual fallback authority via the same module entry
-   functions (live `isOwner` lookup).
+2. **Thin Safe modules.** Each module forwards to one Proxy with one
+   binding immutable target. Maintains v1's per-protocol-direction
+   modularity for blast-radius purposes.
 
-3. **Approve hygiene baked in.** Every ERC-20 deposit module does
-   `approve(target, 0) → approve(target, amount) → supply → approve(target, 0)`
-   to defeat both USDT's "non-zero → non-zero requires reset" requirement and
-   any residual allowance attack surface after the call.
+3. **Routing fee on `reallocate` only.** Mirrors Rosetta's MorphoProxy.
+   Default `0.0001 %`, capped at `MAX_FEE = 0.1 %` (immutable). Deposits
+   and standalone withdrawals charge no fee.
 
-4. **Recipient pinned in calldata.** Every protocol call uses the variant
-   that takes the recipient as an explicit parameter (Aave `onBehalfOf`,
-   Comet `supplyTo`/`withdrawTo`, ERC-4626 `receiver`/`owner`, Maple
-   `requestRedeem(shares, owner)`, Lido `requestWithdrawals(amounts, owner)`,
-   Ethena `unstake(receiver)`). The recipient is set to `safe` at construction
-   and embedded in calldata — not a runtime parameter.
+4. **Allowance hygiene at both layers.** Module does
+   `approve(0) → approve(amount) → call → approve(0)` on the asset to
+   the Proxy. Proxy does `forceApprove` to the underlying protocol then
+   `approve(target, 0)` when delisting.
 
-5. **Multi-phase protocols modelled as separate modules.** Maple
-   (request → process → redeem), Lido (stake / request / claim), and Ethena
-   (deposit / cooldown / unstake) each ship as multiple discrete modules with
-   one entry point per phase. Avoids "atomic but wrong-order" pitfalls.
+5. **Recipient pinning at both layers.** Module passes `safe` to Proxy;
+   Proxy uses `msg.sender` (= Safe) as recipient in the protocol call.
+   Double-layer defence.
 
-6. **Balance delta = ground truth.** Even when the protocol returns a
-   numeric result (Aave, ERC-4626), the module computes
-   `balanceOf(asset, safe)` before and after, returns the delta, and reverts
-   if the delta is wrong-signed. Catches the Comet "no return value" class
-   uniformly.
+6. **Direct-from-Safe carve-outs.** Lido stake (`stETH.submit`) and
+   Ethena cooldown/unstake stay direct because proxying either adds an
+   unnecessary transfer (Lido) or commingles per-user state in a
+   singleton (Ethena `cooldowns[msg.sender]`).
 
-7. **Tests deal assets directly to the Safe with `deal(token, safe, amount, true)`.** The
-   `true` argument adjusts `totalSupply` for tokens that track it (USDT, USDC,
-   USDS, DAI, USDe). For Lido we use `vm.deal` for native ETH.
+7. **Aave withdrawals via aToken pull.** Aave V3 has no on-behalf-of
+   withdrawal; `Pool.withdraw` burns from `msg.sender`. The proxy
+   pulls aTokens from the Safe (allowance pre-set by the module) and
+   then calls `Pool.withdraw` from itself; underlying is sent to the
+   Safe.
 
-8. **ONCHAIN_COMPACT verifier wrapping is absent.** Unlike the sister repo,
-   there is no Mellow Verifier to preflight against. The Safe's
-   `execTransactionFromModule` is the only authority check on the inner
-   call.
+8. **Compound V3 withdrawals via `allow` + `withdrawFrom`.** First
+   withdrawal call ensures the Safe has set `Comet.allow(proxy, true)`
+   once; subsequent calls use `withdrawFrom(Safe, Safe, asset, amount)`.
 
-## Compilation gotchas observed
+9. **Maple withdrawals via MANUAL mode.** `MapleRedemptionProxy.requestRedeem`
+   transfers shares from the Safe into the proxy, which then calls
+   `Pool.requestRedeem(shares, address(this))`. The pool delegate
+   processes redemptions targeting the proxy (so the proxy must be
+   MANUAL-mode-flagged by the delegate). `MapleRedemptionProxy.redeem`
+   then calls `Pool.redeem(shares, this, this)` and transfers underlying
+   to the Safe.
 
-- Foundry's compiler-lint complaint about non-SCREAMING_SNAKE_CASE
-  immutables is intentionally ignored — interface consistency with the
-  sister repo (`safe()`, `target()`, `asset()` getters) outweighs the
-  style preference.
-- Aave V3 USDC AToken address changed in past upgrades; pinned to the
-  current AToken (`getReserveData(USDC).aTokenAddress`) at `FORK_BLOCK`.
-- Mainnet USDT requires `safeIncreaseAllowance`-style reset-to-zero, which
-  the deposit module bakes in.
+10. **`via_ir = true` is now required** because Aave V3's
+    `getReserveData(asset)` returns a 15-element tuple that exceeds the
+    stack-depth budget under regular Yul.
 
-## Open items
+## Compilation / runtime notes
 
-- **Lido claim module.** Withdrawal claim is intentionally out of the
-  initial test scope because Lido oracle finalisation is multi-day off-chain.
-  A `LidoStEthClaimModule` can be added later as a thin wrapper around
-  `WithdrawalQueue.claimWithdrawals(ids, hints)` with the Safe as recipient.
-- **Permit / Permit2 deposit path.** USDC and DAI support EIP-2612; a
-  combined `permit + supply` deposit module could eliminate the
-  `approve → re-zero` sequence. Deferred.
+- `forge test` against the slow public RPC took a long time on v1
+  (~6–13 min per suite). With a private RPC (Alchemy / Infura) each suite
+  runs in 5–30 s.
+- The reallocate test triggers the same-block guard if the deposit and
+  reallocate happen in the same block. Tests now `vm.roll +
+  vm.warp` between them.
